@@ -51,6 +51,29 @@ pub fn luks_of_device(device: &str) -> Option<String> {
     luks_of_dm_uuid(&uuid)
 }
 
+/// Time the machine has spent asleep since boot: the boot-time clock,
+/// which counts sleep, less the monotonic one, which doesn't.
+pub fn time_asleep() -> std::time::Duration {
+    fn clock(id: libc::clockid_t) -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid clock id and a writable timespec.
+        unsafe { libc::clock_gettime(id, &mut ts) };
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+    let boot = clock(libc::CLOCK_BOOTTIME);
+    let mono = clock(libc::CLOCK_MONOTONIC);
+    boot.saturating_sub(mono)
+}
+
+/// Whether the machine slept between two readings of `time_asleep` (by
+/// more than the clocks' drift: a second).
+pub fn slept_since(before: std::time::Duration, now: std::time::Duration) -> bool {
+    now > before + std::time::Duration::from_secs(1)
+}
+
 /// What the watcher knows of the encrypted drives it has seen mounted.
 #[derive(Default, Debug)]
 pub struct Watch {
@@ -176,6 +199,24 @@ mod tests {
         let gone = w.drive_gone("/dev/nvme1n1", false);
         assert_eq!(gone, vec![(normal_uuid(LUKS), false)]);
         assert_eq!(w.awaited(), vec![normal_uuid(LUKS)]);
+    }
+
+    #[test]
+    fn sleep_by_the_clocks() {
+        use std::time::Duration;
+        let a = time_asleep();
+        assert!(
+            !slept_since(a, time_asleep()),
+            "no sleep between two readings"
+        );
+        assert!(slept_since(
+            Duration::from_secs(10),
+            Duration::from_secs(40)
+        ));
+        assert!(!slept_since(
+            Duration::from_secs(10),
+            Duration::from_millis(10_500)
+        ));
     }
 
     #[test]

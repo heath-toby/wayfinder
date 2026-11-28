@@ -37,21 +37,27 @@ const SETTLE: Duration = Duration::from_secs(3);
 const AFTER_WAKE: Duration = Duration::from_secs(15);
 /// How long after waking a drive held for has to come back.
 const BACK_WITHIN: Duration = Duration::from_secs(120);
+/// How often to look whether the machine has slept.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
 
 struct State {
     watch: Watch,
     /// Mounted encrypted drives: mount root → (LUKS UUID, drive).
     mounts: HashMap<String, (String, String)>,
     tx: UnboundedSender<Event>,
-    /// Between logind's PrepareForSleep(true) and (false).
-    asleep: bool,
+    /// Time spent asleep since boot, at the last look (`watch_sleep`).
+    slept: Duration,
+    /// When the last sleep was noticed to have ended.
     woke_at: Option<Instant>,
 }
 
 impl State {
     /// Whether a drive going now went with a sleep.
     fn in_sleep(&self) -> bool {
-        self.asleep || self.woke_at.is_some_and(|t| t.elapsed() < AFTER_WAKE)
+        // (Asleep since the last look — the disconnect heard before the
+        // next look sees it — or woke just now.)
+        drives::slept_since(self.slept, drives::time_asleep())
+            || self.woke_at.is_some_and(|t| t.elapsed() < AFTER_WAKE)
     }
 }
 
@@ -81,7 +87,7 @@ pub fn start(tx: UnboundedSender<Event>) {
                 watch: Watch::default(),
                 mounts: HashMap::new(),
                 tx,
-                asleep: false,
+                slept: drives::time_asleep(),
                 woke_at: None,
             }));
             watch_sleep(&state);
@@ -247,36 +253,19 @@ fn volume_added(state: &Rc<RefCell<State>>, vol: &gio::Volume) {
     );
 }
 
-/// Follow logind's PrepareForSleep, to tell a drive gone with the sleep from
-/// one unplugged, and to let go of what hasn't come back soon after waking.
+/// Notice each sleep, by the kernel's count of time spent asleep (the
+/// boot-time clock less the monotonic one): to tell a drive gone with the
+/// sleep from one unplugged, and to let go of what hasn't come back soon
+/// after waking. (Not logind's PrepareForSleep: around a suspend the
+/// service is frozen and thawed, and that signal wasn't heard in time, or
+/// at all.)
 fn watch_sleep(state: &Rc<RefCell<State>>) {
-    let bus = match gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
-        Ok(bus) => bus,
-        Err(e) => {
-            log::warn!("can't follow sleep for encrypted drives: {e}");
-            return;
-        }
-    };
     let state = state.clone();
-    // (As in Wayfinder's own listener: the newer subscribe_to_signal
-    // unsubscribes when its guard is dropped.)
-    #[allow(deprecated)]
-    let id = bus.signal_subscribe(
-        Some("org.freedesktop.login1"),
-        Some("org.freedesktop.login1.Manager"),
-        Some("PrepareForSleep"),
-        Some("/org/freedesktop/login1"),
-        None,
-        gio::DBusSignalFlags::NONE,
-        move |_, _, _, _, _, params| {
-            let Some((going,)) = params.get::<(bool,)>() else {
-                return;
-            };
-            let mut s = state.borrow_mut();
-            s.asleep = going;
-            if going {
-                return;
-            }
+    glib::timeout_add_local(LOOK_EVERY, move || {
+        let now = drives::time_asleep();
+        let mut s = state.borrow_mut();
+        if drives::slept_since(s.slept, now) {
+            log::info!("woke from sleep");
             s.woke_at = Some(Instant::now());
             let state = state.clone();
             glib::timeout_add_local_once(BACK_WITHIN, move || {
@@ -286,9 +275,8 @@ fn watch_sleep(state: &Rc<RefCell<State>>) {
                     release(&luks, "not back within two minutes of waking");
                 }
             });
-        },
-    );
-    // (Kept for the life of the service: the subscription isn't undone,
-    // and the connection is a shared singleton.)
-    let _ = id;
+        }
+        s.slept = now;
+        glib::ControlFlow::Continue
+    });
 }
