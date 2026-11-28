@@ -84,9 +84,11 @@ install -Dm755 target/release/wayfinder        /usr/bin/wayfinder
 install -Dm755 target/release/wayfinder-sync   /usr/bin/wayfinder-sync
 install -Dm755 target/release/wayfinder-portal /usr/bin/wayfinder-portal
 
-# App menus, and "show in folder" from other apps
+# App menus
 install -Dm644 data/org.wayfinder.FileManager.desktop -t /usr/share/applications/
-install -Dm644 data/org.freedesktop.FileManager1.service -t /usr/share/dbus-1/services/
+
+# "Show in folder" from other apps: kept aside, for each user to choose (below)
+install -Dm644 data/org.freedesktop.FileManager1.service -t /usr/share/wayfinder/
 
 # The bundled context menu actions
 install -Dm644 data/actions/*.desktop -t /usr/share/wayfinder/actions/
@@ -96,7 +98,9 @@ install -Dm644 data/org.freedesktop.impl.portal.desktop.wayfinder.service -t /us
 install -Dm644 data/wayfinder.portal -t /usr/share/xdg-desktop-portal/portals/
 ```
 
-The D-Bus service files name `/usr/bin`; installed elsewhere, change their `Exec` lines to match. Installing the portal files only makes the file chooser available: choosing it as a desktop's file dialog is each user's setting (`install-portal.sh` does that for you, below).
+The D-Bus service files name `/usr/bin`; installed elsewhere, change their `Exec` lines to match.
+
+`org.freedesktop.FileManager1.service` doesn't go in `/usr/share/dbus-1/services/`: other file managers (Nautilus among them) install a file of that name there, since only one program can answer apps' "show in folder" requests. Each user who wants Wayfinder to answer them copies it to `~/.local/share/dbus-1/services/`, which takes precedence (see [Default file manager](#default-file-manager)). Installing the portal files only makes the file chooser available: choosing it as a desktop's file dialog is each user's setting (`install-portal.sh` does that for you, below).
 
 Wayfinder Sync's systemd user unit isn't installed here: Wayfinder's setup guide writes it (to `~/.config/systemd/user/wayfinder-sync.service`, pointing at the `wayfinder-sync` beside `wayfinder`) the first time you keep something offline on an rclone drive.
 
@@ -115,6 +119,7 @@ For the desktop file and the D-Bus service in `~/.local`, see [Default file mana
 ### Packaging
 
 - Build with `cargo build --release --locked` (or your distribution's Cargo helper, building all binaries); the files to install are those under [Installing for everyone](#installing-for-everyone). There's no other build system, configure step or generated file.
+- Don't install `org.freedesktop.FileManager1.service` into `/usr/share/dbus-1/services/`: it collides with other file managers' (Nautilus's, for one). Ship it in `/usr/share/wayfinder/` for users to copy, as above.
 - A live (`9999`) Gentoo ebuild can use the `cargo` and `git-r3` eclasses with `cargo_live_src_unpack`, which fetches the crates in `src_unpack`; a versioned one lists the crates from `Cargo.lock` (`pycargoebuild` writes the list).
 - `RDEPEND`: GTK 4.14 or later, plus `gvfs` and `udisks2`; `rclone` and `xdg-desktop-portal` as optional extras. `BDEPEND`: Rust 1.88 or later and `pkg-config`.
 - The unit tests (`cargo test`) need no display. One uses the kernel keyring, and passes where the keyring isn't usable (in a build sandbox, say).
