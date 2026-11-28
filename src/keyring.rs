@@ -19,9 +19,18 @@ const KEYCTL_READ: libc::c_long = 11;
 /// read and forget it. Nobody else: nothing.
 const PERM: libc::c_long = 0x3f3f_0000;
 
+/// Remembered until restart, by the user's choice ("Remember the
+/// passphrase until restart").
+const REMEMBERED: &str = "wayfinder:luks:";
+/// Held only while the drive is mounted, to mount it again after sleep
+/// ("Reconnect encrypted drives after sleep"); forgotten by `wayfinder-sync`
+/// when the drive is unmounted, unplugged while awake, or not back soon
+/// after waking.
+const HELD: &str = "wayfinder:luks-held:";
+
 /// The key's name for the encrypted volume with `uuid`.
 pub fn key_name(uuid: &str) -> String {
-    format!("wayfinder:luks:{uuid}")
+    format!("{REMEMBERED}{uuid}")
 }
 
 fn find(name: &str) -> Option<libc::c_long> {
@@ -41,9 +50,8 @@ fn find(name: &str) -> Option<libc::c_long> {
     (id > 0).then_some(id)
 }
 
-/// The passphrase remembered for `uuid`, if any.
-pub fn recall(uuid: &str) -> Option<String> {
-    let id = find(&key_name(uuid))?;
+fn read(name: &str) -> Option<String> {
+    let id = find(name)?;
     let mut buf = vec![0u8; 4096];
     // SAFETY: the buffer is writable for its full length.
     let n = unsafe {
@@ -62,14 +70,8 @@ pub fn recall(uuid: &str) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-/// Whether a passphrase is remembered for `uuid`.
-pub fn is_remembered(uuid: &str) -> bool {
-    find(&key_name(uuid)).is_some()
-}
-
-/// Remember `passphrase` for `uuid` (replacing any before).
-pub fn remember(uuid: &str, passphrase: &str) -> bool {
-    let (Ok(ty), Ok(desc)) = (CString::new("user"), CString::new(key_name(uuid))) else {
+fn add(name: &str, passphrase: &str) -> bool {
+    let (Ok(ty), Ok(desc)) = (CString::new("user"), CString::new(name)) else {
         return false;
     };
     // SAFETY: valid strings, and a payload pointer/length pair from a &str.
@@ -91,12 +93,46 @@ pub fn remember(uuid: &str, passphrase: &str) -> bool {
     true
 }
 
-/// Forget the passphrase remembered for `uuid`.
-pub fn forget(uuid: &str) {
-    if let Some(id) = find(&key_name(uuid)) {
+fn remove(name: &str) {
+    if let Some(id) = find(name) {
         // SAFETY: plain integer arguments.
         unsafe { libc::syscall(libc::SYS_keyctl, KEYCTL_UNLINK, id, KEY_SPEC_USER_KEYRING) };
     }
+}
+
+/// The passphrase remembered for `uuid`, if any.
+pub fn recall(uuid: &str) -> Option<String> {
+    read(&key_name(uuid))
+}
+
+/// Whether a passphrase is remembered for `uuid`.
+pub fn is_remembered(uuid: &str) -> bool {
+    find(&key_name(uuid)).is_some()
+}
+
+/// Remember `passphrase` for `uuid` (replacing any before).
+pub fn remember(uuid: &str, passphrase: &str) -> bool {
+    add(&key_name(uuid), passphrase)
+}
+
+/// Forget the passphrase remembered for `uuid`.
+pub fn forget(uuid: &str) {
+    remove(&key_name(uuid));
+}
+
+/// Hold `passphrase` for `uuid` while it's mounted.
+pub fn hold(uuid: &str, passphrase: &str) -> bool {
+    add(&format!("{HELD}{uuid}"), passphrase)
+}
+
+/// The passphrase held for `uuid`, if any.
+pub fn held(uuid: &str) -> Option<String> {
+    read(&format!("{HELD}{uuid}"))
+}
+
+/// Let go of the passphrase held for `uuid`.
+pub fn release(uuid: &str) {
+    remove(&format!("{HELD}{uuid}"));
 }
 
 #[cfg(test)]
@@ -122,5 +158,18 @@ mod tests {
         forget(&uuid);
         assert!(recall(&uuid).is_none());
         assert!(!is_remembered(&uuid));
+    }
+
+    #[test]
+    fn held_apart_from_remembered() {
+        let uuid = format!("test-held-{}", std::process::id());
+        if !hold(&uuid, "held") || held(&uuid).is_none() {
+            release(&uuid);
+            return;
+        }
+        assert!(recall(&uuid).is_none(), "holding isn't remembering");
+        assert_eq!(held(&uuid).as_deref(), Some("held"));
+        release(&uuid);
+        assert!(held(&uuid).is_none());
     }
 }

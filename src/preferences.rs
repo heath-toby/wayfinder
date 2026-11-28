@@ -46,6 +46,25 @@ pub fn show(parent: &gtk::Window) {
         "Every window open when Wayfinder last closed opens again, at the folder it showed",
     )]);
     general.append(&reopen);
+
+    let drives = gtk::Label::builder()
+        .label("Encrypted drives")
+        .xalign(0.0)
+        .css_classes(["heading"])
+        .margin_top(8)
+        .build();
+    general.append(&drives);
+    let reconnect = gtk::CheckButton::with_label("Reconnect encrypted drives after sleep");
+    reconnect.set_active(wayfinder::state::load_reconnect_drives());
+    reconnect.update_property(&[gtk::accessible::Property::Description(
+        "Sleep switches USB and Thunderbolt drives off. With this on, a drive you unlocked \
+         is unlocked and mounted again when it comes back after sleep, without asking for \
+         its passphrase: it's held in memory while the drive is mounted, and forgotten when \
+         you unmount or unplug it, or if it isn't back within two minutes of waking. Needs \
+         Wayfinder Sync's background service.",
+    )]);
+    reconnect.connect_toggled(|c| wayfinder::state::save_reconnect_drives(c.is_active()));
+    general.append(&reconnect);
     notebook.append_page(&general, Some(&gtk::Label::new(Some("General"))));
 
     // Sidebar

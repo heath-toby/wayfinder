@@ -266,16 +266,23 @@ fn eject_mount_at(widget: &gtk::Widget, mount_path: &str, label: &str) {
     let w: gtk::Widget = window.map(|w| w.upcast()).unwrap_or_else(|| widget.clone());
     let name = label.to_string();
     // GVfs locks an encrypted drive again once it's unmounted.
-    let locks = is_encrypted(&mount);
+    let luks = luks_of_mount(&mount);
+    let locks = luks.is_some();
     let done = move |result: Result<(), glib::Error>| match result {
-        Ok(()) => w.announce(
-            &if locks {
-                format!("{name} unmounted and locked")
-            } else {
-                format!("{name} can be removed")
-            },
-            gtk::AccessibleAnnouncementPriority::Medium,
-        ),
+        Ok(()) => {
+            // A passphrase held for after sleep isn't needed any more.
+            if let Some(luks) = &luks {
+                keyring::release(&crate::drives::dashed_uuid(luks));
+            }
+            w.announce(
+                &if locks {
+                    format!("{name} unmounted and locked")
+                } else {
+                    format!("{name} can be removed")
+                },
+                gtk::AccessibleAnnouncementPriority::Medium,
+            )
+        }
         Err(e) => {
             log::error!("Failed to eject {name}: {e}");
             w.announce(
@@ -306,13 +313,34 @@ fn eject_mount_at(widget: &gtk::Widget, mount_path: &str, label: &str) {
     }
 }
 
-/// Whether `mount` is of an unlocked encrypted (LUKS) device.
-fn is_encrypted(mount: &gio::Mount) -> bool {
+/// The LUKS container `mount` is unlocked from, if it's encrypted.
+fn luks_of_mount(mount: &gio::Mount) -> Option<String> {
     mount
         .volume()
         .and_then(|v| v.identifier(gio::VOLUME_IDENTIFIER_KIND_UNIX_DEVICE))
         .and_then(|d| crate::drives::luks_of_device(&d))
-        .is_some()
+}
+
+/// Whether Wayfinder Sync's service, which reconnects drives after sleep,
+/// is running (without it, a passphrase held for that would serve nothing).
+fn sync_service_running() -> bool {
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return false;
+    };
+    bus.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        Some(&("org.wayfinder.Sync",).to_variant()),
+        Some(glib::VariantTy::new("(b)").unwrap()),
+        gio::DBusCallFlags::NONE,
+        500,
+        gio::Cancellable::NONE,
+    )
+    .ok()
+    .and_then(|r| r.get::<(bool,)>())
+    .is_some_and(|(b,)| b)
 }
 
 /// Mount `vol` (named `label`, `vol_id` in MOUNTING), asking for a
@@ -343,12 +371,18 @@ fn mount_volume(
         move |result| match result {
             Ok(()) => {
                 MOUNTING.with(|m| m.borrow_mut().retain(|v| *v != vol_id));
-                if let Some(pass) = asked.to_remember.take() {
-                    if !keyring::remember(&vol_id, &pass) {
-                        list.announce(
-                            "Couldn't remember the passphrase",
-                            gtk::AccessibleAnnouncementPriority::Medium,
-                        );
+                if let Some(pass) = asked.typed.take() {
+                    if asked.remember.get() {
+                        if !keyring::remember(&vol_id, &pass) {
+                            list.announce(
+                                "Couldn't remember the passphrase",
+                                gtk::AccessibleAnnouncementPriority::Medium,
+                            );
+                        }
+                    } else if crate::state::load_reconnect_drives() && sync_service_running() {
+                        // Only while it's mounted: Wayfinder Sync lets go of
+                        // it once the drive is unmounted or unplugged.
+                        keyring::hold(&vol_id, &pass);
                     }
                 }
                 // Open it — unless the user has chosen something else

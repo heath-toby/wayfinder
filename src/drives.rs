@@ -14,6 +14,23 @@ pub fn normal_uuid(uuid: &str) -> String {
         .collect()
 }
 
+/// A normalised UUID written the usual way (8-4-4-4-12), as GIO gives a
+/// volume's and the keyring's key names use.
+pub fn dashed_uuid(uuid: &str) -> String {
+    let h = normal_uuid(uuid);
+    if h.len() != 32 {
+        return uuid.to_string();
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
 /// The LUKS UUID in a device-mapper UUID cryptsetup gave its device
 /// ("CRYPT-LUKS2-b7a69eb5…-name"), normalised.
 pub fn luks_of_dm_uuid(dm_uuid: &str) -> Option<String> {
@@ -59,18 +76,27 @@ impl Watch {
         }
     }
 
-    /// `drive` has gone: what was mounted on it is awaited.
-    pub fn drive_gone(&mut self, drive: &str) {
+    /// `drive` has gone: what was mounted on it is awaited. Returns what
+    /// was mounted on it, and whether that was during sleep (`asleep`) or
+    /// the drive was unplugged while awake (then only a passphrase the
+    /// user chose to remember brings it back).
+    pub fn drive_gone(&mut self, drive: &str, asleep: bool) -> Vec<(String, bool)> {
         let gone: Vec<String> = self
             .seen
             .iter()
             .filter(|(_, (d, _))| d == drive)
             .map(|(k, _)| k.clone())
             .collect();
-        for k in gone {
-            self.seen.remove(&k);
-            self.awaiting.insert(k);
+        for k in &gone {
+            self.seen.remove(k);
+            self.awaiting.insert(k.clone());
         }
+        gone.into_iter().map(|k| (k, asleep)).collect()
+    }
+
+    /// Everything awaited.
+    pub fn awaited(&self) -> Vec<String> {
+        self.awaiting.iter().cloned().collect()
     }
 
     /// A while after its mount went, `luks`'s drive is still here: the user
@@ -119,7 +145,7 @@ mod tests {
         // Suspend: the drive goes (before or after the mount is cleaned up).
         let mut w = Watch::default();
         w.mounted(LUKS, "/dev/nvme1n1");
-        w.drive_gone("/dev/nvme1n1");
+        w.drive_gone("/dev/nvme1n1", true);
         w.unmounted(LUKS);
         assert!(w.returned(LUKS));
         assert!(!w.returned(LUKS), "only once");
@@ -127,7 +153,7 @@ mod tests {
         let mut w = Watch::default();
         w.mounted(LUKS, "/dev/nvme1n1");
         w.unmounted(LUKS);
-        w.drive_gone("/dev/nvme1n1");
+        w.drive_gone("/dev/nvme1n1", true);
         w.settle(LUKS);
         assert!(w.returned(LUKS));
     }
@@ -139,15 +165,30 @@ mod tests {
         w.unmounted(LUKS);
         w.settle(LUKS);
         // Later unplugged and plugged in again: not mounted by itself.
-        w.drive_gone("/dev/nvme1n1");
+        w.drive_gone("/dev/nvme1n1", true);
         assert!(!w.returned(LUKS));
+    }
+
+    #[test]
+    fn says_whether_it_went_in_sleep() {
+        let mut w = Watch::default();
+        w.mounted(LUKS, "/dev/nvme1n1");
+        let gone = w.drive_gone("/dev/nvme1n1", false);
+        assert_eq!(gone, vec![(normal_uuid(LUKS), false)]);
+        assert_eq!(w.awaited(), vec![normal_uuid(LUKS)]);
+    }
+
+    #[test]
+    fn dashed() {
+        assert_eq!(dashed_uuid("b7a69eb580ba49d799c341699a35c7fa"), LUKS);
+        assert_eq!(dashed_uuid(LUKS), LUKS);
     }
 
     #[test]
     fn another_drive_going_changes_nothing() {
         let mut w = Watch::default();
         w.mounted(LUKS, "/dev/nvme1n1");
-        w.drive_gone("/dev/sda");
+        w.drive_gone("/dev/sda", true);
         assert!(!w.is_awaited(LUKS));
     }
 }

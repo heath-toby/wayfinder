@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.10.0
+
+### New
+
+- **Reconnect encrypted drives after sleep** (Preferences > General, off unless you switch it on) — the comeback after sleep from 2.9.0, without having to tick "Remember the passphrase until restart". With it on, the passphrase of a drive you unlock in Wayfinder is held in the kernel's memory while the drive is mounted, and let go of when you unmount it, when you unplug it while the computer is awake (plugged in again, it asks), or if it isn't back within two minutes of waking (taken away while the computer slept). Needs Wayfinder Sync's background service; without it nothing is held.
+
 ## 2.9.0
 
 ### New

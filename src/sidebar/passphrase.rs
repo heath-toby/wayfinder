@@ -20,9 +20,12 @@ pub(super) struct Asked {
     pub given: Cell<bool>,
     /// It was the remembered one, not typed.
     pub used_remembered: Cell<bool>,
-    /// Typed, with "Remember the passphrase until restart" ticked: kept
-    /// once it has unlocked the drive (a wrong one never is).
-    pub to_remember: RefCell<Option<String>>,
+    /// The passphrase typed: kept, once it has unlocked the drive (a wrong
+    /// one never is), if `remember` — or held while the drive is mounted,
+    /// with "Reconnect encrypted drives after sleep" on.
+    pub typed: RefCell<Option<String>>,
+    /// "Remember the passphrase until restart" was ticked.
+    pub remember: Cell<bool>,
 }
 
 /// A mount operation for mounting `label`, over `window`: GTK's for
@@ -176,9 +179,8 @@ fn ask(
             }
             answered.set(true);
             asked.given.set(true);
-            if remember.is_active() {
-                asked.to_remember.replace(Some(pass.to_string()));
-            }
+            asked.typed.replace(Some(pass.to_string()));
+            asked.remember.set(remember.is_active());
             op.set_password(Some(&pass));
             // Asked for every time: never kept in the keyring.
             op.set_password_save(gio::PasswordSave::Never);

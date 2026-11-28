@@ -8,11 +8,19 @@
 //! unlocked and mounted again when it's back — so whatever waits for its
 //! mount (a backup's .path unit, say) carries on. One the user unmounted is
 //! left alone.
+//!
+//! With "Reconnect encrypted drives after sleep" on, Wayfinder also *holds*
+//! the passphrase of a drive it unlocked while the drive is mounted
+//! (`keyring::hold`), so it comes back after sleep without "Remember" being
+//! ticked. The hold is let go of here when the drive is unmounted, when it's
+//! unplugged while the machine is awake (that's deliberate: plugged in
+//! again, it asks), and if it isn't back within `BACK_WITHIN` of waking
+//! (taken away while the machine slept).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -24,12 +32,36 @@ use crate::Event;
 /// How long after a mount goes the drive must still be there for it to
 /// count as unmounted by the user.
 const SETTLE: Duration = Duration::from_secs(3);
+/// A drive that goes this soon after waking went with the sleep (the
+/// disconnect may be heard just after the wake).
+const AFTER_WAKE: Duration = Duration::from_secs(15);
+/// How long after waking a drive held for has to come back.
+const BACK_WITHIN: Duration = Duration::from_secs(120);
 
 struct State {
     watch: Watch,
     /// Mounted encrypted drives: mount root → (LUKS UUID, drive).
     mounts: HashMap<String, (String, String)>,
     tx: UnboundedSender<Event>,
+    /// Between logind's PrepareForSleep(true) and (false).
+    asleep: bool,
+    woke_at: Option<Instant>,
+}
+
+impl State {
+    /// Whether a drive going now went with a sleep.
+    fn in_sleep(&self) -> bool {
+        self.asleep || self.woke_at.is_some_and(|t| t.elapsed() < AFTER_WAKE)
+    }
+}
+
+/// Let go of the passphrase held for the LUKS container `luks`.
+fn release(luks: &str, why: &str) {
+    let uuid = drives::dashed_uuid(luks);
+    if wayfinder::keyring::held(&uuid).is_some() {
+        log::info!("letting go of the passphrase held for {uuid}: {why}");
+        wayfinder::keyring::release(&uuid);
+    }
 }
 
 /// Watch for encrypted drives, on a thread of its own running GLib's
@@ -49,7 +81,10 @@ pub fn start(tx: UnboundedSender<Event>) {
                 watch: Watch::default(),
                 mounts: HashMap::new(),
                 tx,
+                asleep: false,
+                woke_at: None,
             }));
+            watch_sleep(&state);
             for m in monitor.mounts() {
                 mount_added(&state, &m);
             }
@@ -65,8 +100,17 @@ pub fn start(tx: UnboundedSender<Event>) {
                 let state = state.clone();
                 monitor.connect_drive_disconnected(move |_, d| {
                     if let Some(id) = drive_id(d) {
-                        log::info!("drive {id} disconnected");
-                        state.borrow_mut().watch.drive_gone(&id);
+                        let in_sleep = state.borrow().in_sleep();
+                        log::info!(
+                            "drive {id} disconnected{}",
+                            if in_sleep { " (with sleep)" } else { "" }
+                        );
+                        let gone = state.borrow_mut().watch.drive_gone(&id, in_sleep);
+                        for (luks, in_sleep) in gone {
+                            if !in_sleep {
+                                release(&luks, "unplugged while awake");
+                            }
+                        }
                     }
                 });
             }
@@ -126,6 +170,7 @@ fn mount_removed(state: &Rc<RefCell<State>>, monitor: &gio::VolumeMonitor, m: &g
             .any(|d| drive_id(d).as_deref() == Some(drive.as_str()));
         if present {
             state.borrow_mut().watch.settle(&luks);
+            release(&luks, "unmounted");
         }
     });
 }
@@ -137,9 +182,15 @@ fn volume_added(state: &Rc<RefCell<State>>, vol: &gio::Volume) {
     if !state.borrow().watch.is_awaited(&uuid) {
         return;
     }
-    // Only with its passphrase remembered (the user's say-so): otherwise it
-    // waits, locked, to be chosen in Wayfinder.
-    let Some(pass) = wayfinder::keyring::recall(&uuid) else {
+    // Only with its passphrase remembered or held (the user's say-so, by
+    // "Remember" or the setting): otherwise it waits, locked, to be chosen
+    // in Wayfinder.
+    let pass = wayfinder::keyring::recall(&uuid).or_else(|| {
+        wayfinder::state::load_reconnect_drives()
+            .then(|| wayfinder::keyring::held(&uuid))
+            .flatten()
+    });
+    let Some(pass) = pass else {
         state.borrow_mut().watch.returned(&uuid);
         return;
     };
@@ -182,6 +233,7 @@ fn volume_added(state: &Rc<RefCell<State>>, vol: &gio::Volume) {
                     if wrong {
                         // Changed since: forgotten, so Wayfinder asks.
                         wayfinder::keyring::forget(&uuid);
+                        wayfinder::keyring::release(&uuid);
                     }
                     (
                         String::new(),
@@ -193,4 +245,50 @@ fn volume_added(state: &Rc<RefCell<State>>, vol: &gio::Volume) {
             let _ = tx.send(Event::DriveBack(path, message));
         },
     );
+}
+
+/// Follow logind's PrepareForSleep, to tell a drive gone with the sleep from
+/// one unplugged, and to let go of what hasn't come back soon after waking.
+fn watch_sleep(state: &Rc<RefCell<State>>) {
+    let bus = match gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
+        Ok(bus) => bus,
+        Err(e) => {
+            log::warn!("can't follow sleep for encrypted drives: {e}");
+            return;
+        }
+    };
+    let state = state.clone();
+    // (As in Wayfinder's own listener: the newer subscribe_to_signal
+    // unsubscribes when its guard is dropped.)
+    #[allow(deprecated)]
+    let id = bus.signal_subscribe(
+        Some("org.freedesktop.login1"),
+        Some("org.freedesktop.login1.Manager"),
+        Some("PrepareForSleep"),
+        Some("/org/freedesktop/login1"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, params| {
+            let Some((going,)) = params.get::<(bool,)>() else {
+                return;
+            };
+            let mut s = state.borrow_mut();
+            s.asleep = going;
+            if going {
+                return;
+            }
+            s.woke_at = Some(Instant::now());
+            let state = state.clone();
+            glib::timeout_add_local_once(BACK_WITHIN, move || {
+                // (Still awaited: not back. Remembered ones may yet come
+                // back; a passphrase only held is let go of.)
+                for luks in state.borrow().watch.awaited() {
+                    release(&luks, "not back within two minutes of waking");
+                }
+            });
+        },
+    );
+    // (Kept for the life of the service: the subscription isn't undone,
+    // and the connection is a shared singleton.)
+    let _ = id;
 }

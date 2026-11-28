@@ -225,6 +225,15 @@ pub fn load_reopen_windows() -> bool {
         .unwrap_or(true)
 }
 
+/// "Reconnect encrypted drives after sleep": off unless chosen.
+pub fn save_reconnect_drives(on: bool) {
+    set_value("reconnect_drives", if on { "true" } else { "false" });
+}
+
+pub fn load_reconnect_drives() -> bool {
+    get_value("reconnect_drives").is_some_and(|v| v == "true")
+}
+
 // -- Window session (multi-window restore) --
 // Stored in ~/.config/wayfinder/windows as one directory path per line.
 
