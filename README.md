@@ -31,41 +31,93 @@ Wayfinder puts accessibility first. Every element is navigable with a keyboard, 
 - **Open and Save dialog for other apps** -- Wayfinder's file chooser can replace your desktop's, via xdg-desktop-portal: file name first, the app's file types, recent folders, Space to choose a file and Space again to let it go (see [File chooser for other apps](#file-chooser-for-other-apps))
 - **Bin integration** -- move to bin, restore, empty, with accessible confirmation dialogs
 
-## Requirements
+## Building and installing
 
-- GTK 4.14 or later
-- Rust 1.70+
-- `gvfs` and `udisks2` for volume management
-- Optional: `bsdtar`, `zip`, `gpg`, `seahorse`, `zenity` for context menu actions
-- Optional: `rclone` for direct rclone operations and Wayfinder Sync (which also needs a systemd user session)
-- Optional: `xdg-desktop-portal` 1.18 or later, for Wayfinder's file chooser in other apps
+No prebuilt binaries are provided: Wayfinder is built from source with Cargo. It builds three programs:
 
-## Building
+1. `wayfinder` — the file manager.
+2. `wayfinder-sync` — Wayfinder Sync's background service (two-way sync of what you keep offline on rclone drives, and reconnecting encrypted drives after sleep). It must be installed in the same folder as `wayfinder`, where Wayfinder's setup guide looks for it.
+3. `wayfinder-portal` — the file chooser other apps can use (optional; see [File chooser for other apps](#file-chooser-for-other-apps)).
+
+### What you need to build it
+
+- **Rust 1.88 or later**, with Cargo (declared as `rust-version` in `Cargo.toml`).
+- **GTK 4.14 or later, with its development files**, and `pkg-config` (GTK's own libraries — GLib, Pango, Cairo, GDK-Pixbuf, Graphene — come with it).
+- A C toolchain (for the GTK bindings' build scripts).
+
+Nothing else: D-Bus, the file watcher and the rest are Rust crates, fetched by Cargo (`Cargo.lock` pins every version).
+
+By distribution:
+
+1. Gentoo: `gui-libs/gtk:4`, `virtual/pkgconfig`, and `dev-lang/rust` or `dev-lang/rust-bin`.
+2. Arch: `gtk4`, `pkgconf`, `rust` (or `rustup`).
+3. Debian and Ubuntu: `libgtk-4-dev`, `pkg-config`, `cargo` (or rustup, if the packaged Rust is older than 1.88).
+4. Fedora: `gtk4-devel`, `pkgconf-pkg-config`, `cargo`.
+
+### What it needs at run time
+
+- GTK 4.14 or later.
+- `gvfs` (with its UDisks2 volume monitor) and `udisks2`: drives in the sidebar, mounting, encrypted (LUKS) drives.
+- A D-Bus session bus.
+- Optional: `rclone`, for direct rclone operations and Wayfinder Sync (which also needs a systemd user session).
+- Optional: `xdg-desktop-portal` 1.18 or later, for Wayfinder's file chooser in other apps.
+- Optional: `bsdtar`, `zip`, `gpg`, `seahorse`, `zenity`, for the bundled context menu actions.
+
+### Building
 
 ```bash
-cargo build --release --bin wayfinder --bin wayfinder-sync
+git clone https://github.com/heath-toby/wayfinder.git
+cd wayfinder
+cargo build --release --locked
+cargo test --locked        # optional: the unit tests need no display
 ```
 
-(`wayfinder-portal`, the file chooser for other apps, is built and installed by `install-portal.sh`: see [File chooser for other apps](#file-chooser-for-other-apps).)
+That builds all three programs, in `target/release/`. (`--locked` uses exactly the dependency versions in `Cargo.lock`.) To build only some: `cargo build --release --locked --bin wayfinder --bin wayfinder-sync`.
 
-The binaries are at `target/release/`. Copy both to `~/.local/bin/` or `/usr/bin/` — `wayfinder-sync` must sit beside `wayfinder`, where Wayfinder's setup guide looks for it.
+To build a released version rather than the latest code, check out its tag first (`git checkout v2.9.0`).
 
-To install the bundled context menu actions:
-
-```bash
-mkdir -p ~/.local/share/wayfinder/actions
-cp data/actions/*.desktop ~/.local/share/wayfinder/actions/
-```
-
-Or for system-wide installation:
+### Installing for everyone
 
 ```bash
-install -Dm755 target/release/wayfinder /usr/bin/wayfinder
-install -Dm755 target/release/wayfinder-sync /usr/bin/wayfinder-sync
-install -Dm644 data/actions/*.desktop -t /usr/share/wayfinder/actions/
+# The programs (wayfinder-sync beside wayfinder)
+install -Dm755 target/release/wayfinder        /usr/bin/wayfinder
+install -Dm755 target/release/wayfinder-sync   /usr/bin/wayfinder-sync
+install -Dm755 target/release/wayfinder-portal /usr/bin/wayfinder-portal
+
+# App menus, and "show in folder" from other apps
 install -Dm644 data/org.wayfinder.FileManager.desktop -t /usr/share/applications/
 install -Dm644 data/org.freedesktop.FileManager1.service -t /usr/share/dbus-1/services/
+
+# The bundled context menu actions
+install -Dm644 data/actions/*.desktop -t /usr/share/wayfinder/actions/
+
+# The file chooser for other apps (optional)
+install -Dm644 data/org.freedesktop.impl.portal.desktop.wayfinder.service -t /usr/share/dbus-1/services/
+install -Dm644 data/wayfinder.portal -t /usr/share/xdg-desktop-portal/portals/
 ```
+
+The D-Bus service files name `/usr/bin`; installed elsewhere, change their `Exec` lines to match. Installing the portal files only makes the file chooser available: choosing it as a desktop's file dialog is each user's setting (`install-portal.sh` does that for you, below).
+
+Wayfinder Sync's systemd user unit isn't installed here: Wayfinder's setup guide writes it (to `~/.config/systemd/user/wayfinder-sync.service`, pointing at the `wayfinder-sync` beside `wayfinder`) the first time you keep something offline on an rclone drive.
+
+### Installing for yourself only
+
+```bash
+install -Dm755 target/release/wayfinder      ~/.local/bin/wayfinder
+install -Dm755 target/release/wayfinder-sync ~/.local/bin/wayfinder-sync
+mkdir -p ~/.local/share/wayfinder/actions
+cp data/actions/*.desktop ~/.local/share/wayfinder/actions/
+./install-portal.sh        # optional: the file chooser for other apps
+```
+
+For the desktop file and the D-Bus service in `~/.local`, see [Default file manager](#default-file-manager).
+
+### Packaging
+
+- Build with `cargo build --release --locked` (or your distribution's Cargo helper, building all binaries); the files to install are those under [Installing for everyone](#installing-for-everyone). There's no other build system, configure step or generated file.
+- A live (`9999`) Gentoo ebuild can use the `cargo` and `git-r3` eclasses with `cargo_live_src_unpack`, which fetches the crates in `src_unpack`; a versioned one lists the crates from `Cargo.lock` (`pycargoebuild` writes the list).
+- `RDEPEND`: GTK 4.14 or later, plus `gvfs` and `udisks2`; `rclone` and `xdg-desktop-portal` as optional extras. `BDEPEND`: Rust 1.88 or later and `pkg-config`.
+- The unit tests (`cargo test`) need no display. One uses the kernel keyring, and passes where the keyring isn't usable (in a build sandbox, say).
 
 ### Default file manager
 
