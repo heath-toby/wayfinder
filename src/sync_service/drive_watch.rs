@@ -104,7 +104,7 @@ pub fn start(tx: UnboundedSender<Event>) {
             }
             {
                 let state = state.clone();
-                monitor.connect_drive_disconnected(move |_, d| {
+                monitor.connect_drive_disconnected(move |monitor, d| {
                     if let Some(id) = drive_id(d) {
                         let in_sleep = state.borrow().in_sleep();
                         log::info!(
@@ -112,9 +112,17 @@ pub fn start(tx: UnboundedSender<Event>) {
                             if in_sleep { " (with sleep)" } else { "" }
                         );
                         let gone = state.borrow_mut().watch.drive_gone(&id, in_sleep);
+                        let awaiting = !gone.is_empty();
                         for (luks, in_sleep) in gone {
                             if !in_sleep {
                                 release(&luks, "unplugged while awake");
+                            }
+                        }
+                        // After a wake, news comes all at once: it may be
+                        // back already, its return heard before its going.
+                        if awaiting {
+                            for v in monitor.volumes() {
+                                volume_added(&state, &v);
                             }
                         }
                     }
@@ -174,8 +182,9 @@ fn mount_removed(state: &Rc<RefCell<State>>, monitor: &gio::VolumeMonitor, m: &g
             .connected_drives()
             .iter()
             .any(|d| drive_id(d).as_deref() == Some(drive.as_str()));
-        if present {
-            state.borrow_mut().watch.settle(&luks);
+        // (Gone with the drive instead, and back already: awaited, so
+        // its passphrase is kept.)
+        if present && state.borrow_mut().watch.settle(&luks) {
             release(&luks, "unmounted");
         }
     });
@@ -197,6 +206,7 @@ fn volume_added(state: &Rc<RefCell<State>>, vol: &gio::Volume) {
             .flatten()
     });
     let Some(pass) = pass else {
+        log::info!("{uuid} is back, but no passphrase is remembered or held for it");
         state.borrow_mut().watch.returned(&uuid);
         return;
     };

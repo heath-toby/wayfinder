@@ -122,13 +122,17 @@ impl Watch {
         self.awaiting.iter().cloned().collect()
     }
 
-    /// A while after its mount went, `luks`'s drive is still here: the user
-    /// unmounted it, and it's not to be mounted again by itself.
-    pub fn settle(&mut self, luks: &str) {
+    /// A while after its mount went, `luks`'s drive is still here: unless
+    /// the drive went (and is back already — a quick one, after sleep), the
+    /// user unmounted it, and it's not to be mounted again by itself.
+    /// Returns whether that's what happened.
+    pub fn settle(&mut self, luks: &str) -> bool {
         let k = normal_uuid(luks);
         if self.seen.get(&k).is_some_and(|(_, unmounted)| *unmounted) {
             self.seen.remove(&k);
+            return true;
         }
+        false
     }
 
     /// `luks` has come back: whether to unlock and mount it (once).
@@ -190,6 +194,24 @@ mod tests {
         // Later unplugged and plugged in again: not mounted by itself.
         w.drive_gone("/dev/nvme1n1", true);
         assert!(!w.returned(LUKS));
+    }
+
+    #[test]
+    fn a_drive_back_before_the_settle_wasnt_unmounted() {
+        // Gone with sleep, back within the settle time: not the user's
+        // unmount (its passphrase must not be let go of).
+        let mut w = Watch::default();
+        w.mounted(LUKS, "/dev/nvme1n1");
+        w.drive_gone("/dev/nvme1n1", true);
+        w.unmounted(LUKS);
+        assert!(!w.settle(LUKS));
+        assert!(w.is_awaited(LUKS));
+
+        // Unmounted by the user: settled.
+        let mut w = Watch::default();
+        w.mounted(LUKS, "/dev/nvme1n1");
+        w.unmounted(LUKS);
+        assert!(w.settle(LUKS));
     }
 
     #[test]
