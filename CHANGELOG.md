@@ -6,6 +6,16 @@
 
 - **Reconnect encrypted drives after sleep** (Preferences > General, off unless you switch it on) — the comeback after sleep from 2.9.0, without having to tick "Remember the passphrase until restart". With it on, the passphrase of a drive you unlock in Wayfinder is held in the kernel's memory while the drive is mounted, and let go of when you unmount it, when you unplug it while the computer is awake (plugged in again, it asks), or if it isn't back within two minutes of waking (taken away while the computer slept). Needs Wayfinder Sync's background service; without it nothing is held.
 
+### Fixed
+
+- **A drive that came back quickly after sleep could stay locked**: its return could be heard before its going (everything comes at once on waking), and be missed. Sleep is now told by the kernel's own count of time asleep, which can't be missed or late, rather than by a signal from logind.
+
+### Documentation and packaging
+
+- **Complete build and install instructions** in the README: what's needed to build (Rust 1.88 or later, GTK 4.14 or later, pkg-config, with package names for Gentoo, Arch, Debian and Fedora) and to run, every file to install and where, for everyone or for one user, and notes for packagers. `Cargo.toml` now declares `rust-version = "1.88"`.
+- **`org.freedesktop.FileManager1.service` is no longer installed into the system D-Bus folder**, where it collides with Nautilus's and other file managers'; it's kept in `/usr/share/wayfinder/`, for each user to copy to `~/.local/share/dbus-1/services/`.
+- **The licence text** (GPL-3.0-or-later) is now in the repository, as `LICENSE`.
+
 ## 2.9.0
 
 ### New
